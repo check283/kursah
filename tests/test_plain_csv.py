@@ -5,7 +5,7 @@ import unittest
 from decimal import Decimal
 
 from src.csv_import import read_plain_csv, table_name_from_filename
-from src.engine import generate_like, plain_compare, plain_metrics
+from src.engine import generate_copy, generate_independent, generate_like, generate_plain, plain_compare, plain_metrics
 
 
 class PlainCsvTests(unittest.TestCase):
@@ -75,6 +75,7 @@ class PlainCsvTests(unittest.TestCase):
         summary = plain_compare("visits", columns, source, generated)["tables"]["visits"]
         self.assertEqual(summary["rows"], {"source": 3, "generated": 3})
         self.assertEqual(summary["exact_row_share"], round(2 / 3, 4))
+        self.assertEqual(summary["exact_non_id_row_share"], summary["exact_row_share"])
         self.assertEqual(summary["columns"]["n"]["mean"], {"source": round(4 / 3, 4), "generated": round(11 / 3, 4)})
         self.assertEqual(summary["columns"]["n"]["median"], {"source": 1, "generated": 1})
         self.assertEqual(
@@ -116,8 +117,103 @@ class PlainCsvTests(unittest.TestCase):
         changed_generated = generate_like(changed_columns, changed_rows, count=3, seed=1)
         changed = plain_compare(changed_name, changed_columns, changed_rows, changed_generated)["tables"][changed_name]
         self.assertEqual(changed["exact_row_share"], 0.0)
+        self.assertEqual(changed["exact_non_id_row_share"], 1.0)
         self.assertNotIn("id", changed["columns"])
         self.assertEqual(changed["columns"]["city"]["share"]["Казань"]["source"], 0.5)
+
+    def test_copy_keeps_non_id_pairs_and_replaces_ids(self) -> None:
+        _name, columns, rows, errors = read_plain_csv(
+            "pairs.csv",
+            "id,x,y\n1,10,10\n2,20,20\n3,30,30\n1,10,10\n".encode("utf-8"),
+        )
+        self.assertEqual(errors, [])
+        generated = generate_plain(columns, rows, count=5, seed=1, mode="copy")
+        self.assertEqual(generated, generate_copy(columns, rows, count=5, seed=1))
+        summary = plain_compare("pairs", columns, rows, generated)["tables"]["pairs"]
+        self.assertEqual(summary["exact_row_share"], 0.0)
+        self.assertEqual(summary["exact_non_id_row_share"], 1.0)
+        self.assertTrue(set(row["id"] for row in generated).isdisjoint({1}))
+        self.assertTrue(all((row["x"], row["y"]) in {(10, 10), (20, 20), (30, 30)} for row in generated))
+        self.assertEqual(summary["rule_checks"]["numeric_out_of_range"], 0)
+        self.assertEqual(summary["rule_checks"]["reused_source_ids"], 0)
+
+    def test_independent_columns_can_break_a_row_pattern(self) -> None:
+        columns = ["x", "y"]
+        rows = [
+            {"x": "1", "y": "1"},
+            {"x": "1", "y": "1"},
+            {"x": "2", "y": "2"},
+            {"x": "2", "y": "2"},
+            {"x": "3", "y": "3"},
+            {"x": "3", "y": "3"},
+        ]
+        generated = generate_independent(columns, rows, count=8, seed=1)
+        self.assertTrue(any(row["x"] != row["y"] for row in generated))
+        self.assertTrue(all(row["x"] in {1, 2, 3} and row["y"] in {1, 2, 3} for row in generated))
+        summary = plain_compare("grid", columns, rows, generated)["tables"]["grid"]
+        self.assertEqual(
+            summary["rule_checks"],
+            {
+                "numeric_out_of_range": 0,
+                "unseen_categories": 0,
+                "duplicate_ids": 0,
+                "reused_source_ids": 0,
+            },
+        )
+        with self.assertRaises(ValueError):
+            generate_plain(columns, rows, count=1, seed=1, mode="other")
+
+    def test_correlations_skip_constants_and_tiny_samples(self) -> None:
+        columns = ["x", "y", "z"]
+        source = [
+            {"x": "1.5", "y": "3.0", "z": "5"},
+            {"x": "2.5", "y": "5.0", "z": "5"},
+            {"x": "3.5", "y": "7.0", "z": "5"},
+            {"x": "4.5", "y": "9.0", "z": "5"},
+        ]
+        same = [
+            {"x": Decimal("1.5"), "y": Decimal("3"), "z": Decimal("5")},
+            {"x": Decimal("2.5"), "y": Decimal("5"), "z": Decimal("5")},
+            {"x": Decimal("3.5"), "y": Decimal("7"), "z": Decimal("5")},
+            {"x": Decimal("4.5"), "y": Decimal("9"), "z": Decimal("5")},
+        ]
+        matched = plain_compare("line", columns, source, same)["tables"]["line"]
+        pair = matched["correlations"]["pairs"][0]
+        self.assertEqual(pair["columns"], ["x", "y"])
+        self.assertEqual(pair["source_pearson"], 1.0)
+        self.assertEqual(pair["generated_pearson"], 1.0)
+        self.assertEqual(matched["correlations"]["mean_absolute_error"]["pearson"], 0.0)
+        self.assertEqual(matched["correlations"]["mean_absolute_error"]["spearman"], 0.0)
+        self.assertEqual(matched["correlations"]["skipped"], [{"column": "z", "reason": "нет разброса"}])
+        self.assertEqual(sum(matched["columns"]["x"]["histogram"]["source"]), 4)
+        self.assertIsNotNone(matched["columns"]["x"]["stdev"]["source"])
+
+        reversed_rows = [
+            {"x": Decimal("1.5"), "y": Decimal("8"), "z": Decimal("5")},
+            {"x": Decimal("2.5"), "y": Decimal("6"), "z": Decimal("5")},
+            {"x": Decimal("3.5"), "y": Decimal("4"), "z": Decimal("5")},
+            {"x": Decimal("4.5"), "y": Decimal("2"), "z": Decimal("5")},
+        ]
+        opposite = plain_compare("line", columns, source, reversed_rows)["tables"]["line"]["correlations"]
+        self.assertEqual(opposite["pairs"][0]["source_pearson"], 1.0)
+        self.assertEqual(opposite["pairs"][0]["generated_pearson"], -1.0)
+        self.assertEqual(opposite["mean_absolute_error"]["pearson"], 2.0)
+
+        tiny = plain_compare(
+            "line",
+            ["x", "y"],
+            [{"x": "1.5", "y": "3.0"}, {"x": "2.5", "y": "5.0"}],
+            [{"x": Decimal("1.5"), "y": Decimal("3")}, {"x": Decimal("2.5"), "y": Decimal("5")}],
+        )["tables"]["line"]["correlations"]
+        self.assertEqual(tiny["pairs"], [])
+        self.assertIsNone(tiny["mean_absolute_error"]["pearson"])
+        self.assertEqual(
+            tiny["skipped"],
+            [
+                {"column": "x", "reason": "меньше 3 числовых значений"},
+                {"column": "y", "reason": "меньше 3 числовых значений"},
+            ],
+        )
 
 
 if __name__ == "__main__":

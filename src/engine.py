@@ -158,6 +158,20 @@ def metrics(spec: Spec, tables: Rows) -> dict[str, Any]:
     return summary
 
 
+def constraint_report(spec: Spec, tables: Rows) -> dict[str, Any]:
+    """Count schema violations. Foreign keys exist only when the JSON declares them."""
+    messages = validate_dataset(spec, tables)
+    present = all(table.name in tables for table in spec.tables)
+    link_messages = validate_links(spec, tables) if present else []
+    unique_messages = [message for message in messages if "повторяется" in message]
+    return {
+        "violations": len(messages),
+        "uniqueness": len(unique_messages),
+        "foreign_keys": len(link_messages),
+        "messages": messages,
+    }
+
+
 def _generate_table(table: TableSpec, ready: Rows, rng: random.Random) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     used = {column.name: set() for column in table.columns if column.unique}
@@ -269,6 +283,93 @@ def generate_like(
     return generated
 
 
+def generate_copy(
+    columns: list[str],
+    rows: list[dict[str, str | None]],
+    count: int,
+    seed: int = 42,
+) -> list[dict[str, Any]]:
+    """Bootstrap complete source rows and assign fresh values to identifier columns."""
+    if isinstance(seed, bool) or not isinstance(seed, int) or seed < 0:
+        raise ValueError("Начальное значение генератора должно быть целым числом от 0")
+    if isinstance(count, bool) or not isinstance(count, int) or count < 1 or count > 100_000:
+        raise ValueError("Количество строк должно быть от 1 до 100000")
+    if not rows:
+        raise ValueError("В таблице нет строк для шаблона")
+
+    roles = _column_roles(columns, rows)
+    typed = [{column: _coerce_cell(row.get(column), roles[column]) for column in columns} for row in rows]
+    identifiers = {
+        column: _plan_identifiers([row[column] for row in typed], count)
+        for column in columns
+        if roles[column] == "id"
+    }
+    rng = random.Random(seed)
+    return [
+        {
+            column: identifiers[column][index] if roles[column] == "id" else template[column]
+            for column in columns
+        }
+        for index in range(count)
+        for template in (rng.choice(typed),)
+    ]
+
+
+def generate_independent(
+    columns: list[str],
+    rows: list[dict[str, str | None]],
+    count: int,
+    seed: int = 42,
+) -> list[dict[str, Any]]:
+    """Draw each non-identifier column from its own observed values.
+
+    Columns are chosen independently, so a relationship between them is not a
+    rule of this mode. Declared ranges, required fields and foreign keys need a
+    JSON schema and are not invented from an arbitrary CSV.
+    """
+    if isinstance(seed, bool) or not isinstance(seed, int) or seed < 0:
+        raise ValueError("Начальное значение генератора должно быть целым числом от 0")
+    if isinstance(count, bool) or not isinstance(count, int) or count < 1 or count > 100_000:
+        raise ValueError("Количество строк должно быть от 1 до 100000")
+    if not rows:
+        raise ValueError("В таблице нет строк для шаблона")
+    roles = _column_roles(columns, rows)
+    typed = [{column: _coerce_cell(row.get(column), roles[column]) for column in columns} for row in rows]
+    planned = {
+        column: _plan_identifiers([row[column] for row in typed], count)
+        for column in columns
+        if roles[column] == "id"
+    }
+    rng = random.Random(seed)
+    generated: list[dict[str, Any]] = []
+    for index in range(count):
+        record: dict[str, Any] = {}
+        for column in columns:
+            if roles[column] == "id":
+                record[column] = planned[column][index]
+            else:
+                record[column] = rng.choice(typed)[column]
+        generated.append(record)
+    return generated
+
+
+def generate_plain(
+    columns: list[str],
+    rows: list[dict[str, str | None]],
+    count: int,
+    seed: int,
+    mode: str,
+) -> list[dict[str, Any]]:
+    """Run one CSV experiment mode: copy, template, or independent columns."""
+    if mode == "copy":
+        return generate_copy(columns, rows, count, seed)
+    if mode == "template":
+        return generate_like(columns, rows, count, seed)
+    if mode == "independent":
+        return generate_independent(columns, rows, count, seed)
+    raise ValueError("Режим CSV неизвестен")
+
+
 def plain_metrics(table: str, columns: list[str], rows: list[dict[str, Any]]) -> dict[str, Any]:
     """Summarise one uploaded or generated table without a schema."""
     column_stats: dict[str, Any] = {}
@@ -300,9 +401,9 @@ def plain_compare(
 ) -> dict[str, Any]:
     """Compare an uploaded CSV with the rows generated from it.
 
-    ``exact_row_share`` is the share of generated rows that repeat a source row
-    exactly. Numeric columns report mean and median. Text columns report the
-    share of each category. Both sides use the column roles of the source.
+    Exact matches are reported both with and without identifier columns. Numeric
+    summaries include spread; categorical summaries include total variation.
+    Pairwise Pearson and Spearman correlations are compared where possible.
     """
     source_rows = _align_plain_rows(columns, source, source)
     generated_rows = _align_plain_rows(columns, source, generated)
@@ -314,6 +415,14 @@ def plain_compare(
         if roles[column] == "id":
             continue
         if _numeric_plain_column(roles[column], source_rows, column):
+            source_values = [
+                float(row[column]) for row in source_rows
+                if isinstance(row.get(column), (int, Decimal)) and not isinstance(row.get(column), bool)
+            ]
+            generated_values = [
+                float(row[column]) for row in generated_rows
+                if isinstance(row.get(column), (int, Decimal)) and not isinstance(row.get(column), bool)
+            ]
             column_stats[column] = {
                 "mean": {
                     "source": _plain_center(source_rows, column, statistics.mean),
@@ -323,33 +432,262 @@ def plain_compare(
                     "source": _plain_center(source_rows, column, statistics.median),
                     "generated": _plain_center(generated_rows, column, statistics.median),
                 },
+                "stdev": {
+                    "source": round(statistics.stdev(source_values), 4) if len(source_values) > 1 else None,
+                    "generated": round(statistics.stdev(generated_values), 4) if len(generated_values) > 1 else None,
+                },
+                "histogram": _shared_histogram(source_values, generated_values),
             }
         else:
             categories = sorted(
-                {
-                    row[column]
-                    for row in source_rows + generated_rows
-                    if isinstance(row.get(column), str)
+                {row[column] for row in source_rows + generated_rows},
+                key=lambda value: (value is not None, str(value)),
+            )
+            shares = {
+                category: {
+                    "source": _plain_share(source_rows, column, category),
+                    "generated": _plain_share(generated_rows, column, category),
                 }
+                for category in categories
+            }
+            total_variation = round(
+                sum(abs(pair["source"] - pair["generated"]) for pair in shares.values()) / 2,
+                4,
             )
             column_stats[column] = {
-                "share": {
-                    category: {
-                        "source": _plain_share(source_rows, column, category),
-                        "generated": _plain_share(generated_rows, column, category),
-                    }
-                    for category in categories
-                }
+                "share": shares,
+                "total_variation": total_variation,
             }
+    numeric_columns = [
+        column for column in columns
+        if roles[column] in {"integer", "number"}
+    ]
+    correlation_report = _compare_correlations(source_rows, generated_rows, numeric_columns)
+    id_columns = [column for column in columns if roles[column] == "id"]
+    comparable_columns = [column for column in columns if column not in id_columns]
+    violations = _plain_rule_checks(columns, source_rows, generated_rows, roles)
     return {
         "tables": {
             table: {
                 "rows": {"source": len(source), "generated": len(generated)},
                 "exact_row_share": _exact_row_share(columns, source_rows, generated_rows),
+                "exact_non_id_row_share": (
+                    _exact_row_share(comparable_columns, source_rows, generated_rows)
+                    if comparable_columns else None
+                ),
                 "columns": column_stats,
+                "correlations": correlation_report,
+                "rule_checks": violations,
             }
         }
     }
+
+
+def _plain_rule_checks(
+    columns: list[str],
+    source: list[dict[str, Any]],
+    generated: list[dict[str, Any]],
+    roles: dict[str, str],
+) -> dict[str, int]:
+    numeric_out_of_range = 0
+    unseen_categories = 0
+    for column in columns:
+        if roles[column] in {"integer", "number"}:
+            values = [row[column] for row in source if row[column] is not None]
+            if values:
+                low, high = min(values), max(values)
+                numeric_out_of_range += sum(
+                    row[column] is not None and not low <= row[column] <= high
+                    for row in generated
+                )
+        elif roles[column] != "id":
+            known = {row[column] for row in source}
+            unseen_categories += sum(row[column] not in known for row in generated)
+    id_duplicates = 0
+    reused_ids = 0
+    for column in (name for name in columns if roles[name] == "id"):
+        values = [row[column] for row in generated if row[column] is not None]
+        id_duplicates += len(values) - len(set(values))
+        source_values = {row[column] for row in source if row[column] is not None}
+        reused_ids += sum(value in source_values for value in values)
+    return {
+        "numeric_out_of_range": numeric_out_of_range,
+        "unseen_categories": unseen_categories,
+        "duplicate_ids": id_duplicates,
+        "reused_source_ids": reused_ids,
+    }
+
+
+def _shared_histogram(source_values: list[float], generated_values: list[float], bins: int = 8) -> dict[str, Any] | None:
+    values = source_values + generated_values
+    if not values:
+        return None
+    low = min(values)
+    high = max(values)
+    if low == high:
+        return {
+            "labels": [f"{low:.4g}"],
+            "source": [len(source_values)],
+            "generated": [len(generated_values)],
+        }
+    bin_count = min(bins, len(values))
+    width = (high - low) / bin_count
+
+    def counts(series: list[float]) -> list[int]:
+        result = [0] * bin_count
+        for value in series:
+            index = int((value - low) / width)
+            if index >= bin_count:
+                index = bin_count - 1
+            result[max(0, index)] += 1
+        return result
+
+    labels = [f"{low + index * width:.4g}-{low + (index + 1) * width:.4g}" for index in range(bin_count)]
+    return {"labels": labels, "source": counts(source_values), "generated": counts(generated_values)}
+
+
+def _compare_correlations(
+    source: list[dict[str, Any]],
+    generated: list[dict[str, Any]],
+    columns: list[str],
+    row_limit: int = 10_000,
+) -> dict[str, Any]:
+    skipped: list[dict[str, str]] = []
+    selected: list[str] = []
+    for column in columns[:20]:
+        source_numbers = _column_numbers(source, column, row_limit)
+        generated_numbers = _column_numbers(generated, column, row_limit)
+        source_status = _variation_status(source_numbers)
+        generated_status = _variation_status(generated_numbers)
+        if source_status != "ok" and generated_status != "ok":
+            if source_status == "constant" or generated_status == "constant":
+                reason = "нет разброса"
+            else:
+                reason = "меньше 3 числовых значений"
+            skipped.append({"column": column, "reason": reason})
+            continue
+        selected.append(column)
+    pairs: list[dict[str, Any]] = []
+    pearson_errors: list[float] = []
+    spearman_errors: list[float] = []
+    for index, left in enumerate(selected):
+        for right in selected[index + 1:]:
+            source_values = _numeric_pairs(source, left, right, row_limit)
+            generated_values = _numeric_pairs(generated, left, right, row_limit)
+            source_pearson = _correlation([x for x, _ in source_values], [y for _, y in source_values])
+            generated_pearson = _correlation([x for x, _ in generated_values], [y for _, y in generated_values])
+            source_spearman = _correlation(
+                _average_ranks([x for x, _ in source_values]),
+                _average_ranks([y for _, y in source_values]),
+            )
+            generated_spearman = _correlation(
+                _average_ranks([x for x, _ in generated_values]),
+                _average_ranks([y for _, y in generated_values]),
+            )
+            pearson_error = _absolute_difference(source_pearson, generated_pearson)
+            spearman_error = _absolute_difference(source_spearman, generated_spearman)
+            if pearson_error is not None:
+                pearson_errors.append(pearson_error)
+            if spearman_error is not None:
+                spearman_errors.append(spearman_error)
+            pairs.append({
+                "columns": [left, right],
+                "source_pearson": source_pearson,
+                "generated_pearson": generated_pearson,
+                "pearson_abs_error": pearson_error,
+                "source_spearman": source_spearman,
+                "generated_spearman": generated_spearman,
+                "spearman_abs_error": spearman_error,
+            })
+    return {
+        "numeric_columns_used": selected,
+        "numeric_columns_omitted": max(0, len(columns) - 20),
+        "skipped": skipped,
+        "pairs": pairs,
+        "mean_absolute_error": {
+            "pearson": round(statistics.mean(pearson_errors), 4) if pearson_errors else None,
+            "spearman": round(statistics.mean(spearman_errors), 4) if spearman_errors else None,
+        },
+    }
+
+
+def _column_numbers(rows: list[dict[str, Any]], column: str, limit: int) -> list[float]:
+    if len(rows) > limit:
+        step = len(rows) / limit
+        chosen = (rows[int(index * step)] for index in range(limit))
+    else:
+        chosen = rows
+    numbers: list[float] = []
+    for row in chosen:
+        value = row.get(column)
+        if isinstance(value, (int, float, Decimal)) and not isinstance(value, bool):
+            numbers.append(float(value))
+    return numbers
+
+
+def _variation_status(values: list[float]) -> str:
+    if len(values) < 3:
+        return "small"
+    if _correlation(values, values) is None:
+        return "constant"
+    return "ok"
+
+
+def _numeric_pairs(
+    rows: list[dict[str, Any]], left: str, right: str, limit: int
+) -> list[tuple[float, float]]:
+    if len(rows) > limit:
+        step = len(rows) / limit
+        indices = (int(index * step) for index in range(limit))
+        selected = (rows[index] for index in indices)
+    else:
+        selected = iter(rows)
+    pairs = []
+    for row in selected:
+        x, y = row.get(left), row.get(right)
+        if (
+            isinstance(x, (int, float, Decimal)) and not isinstance(x, bool)
+            and isinstance(y, (int, float, Decimal)) and not isinstance(y, bool)
+        ):
+            pairs.append((float(x), float(y)))
+    return pairs
+
+
+def _correlation(left: list[float], right: list[float]) -> float | None:
+    # Two points make Pearson ±1 whenever both sides vary, so pairs shorter than 3 are omitted.
+    if len(left) != len(right) or len(left) < 3:
+        return None
+    left_mean = statistics.mean(left)
+    right_mean = statistics.mean(right)
+    left_centered = [value - left_mean for value in left]
+    right_centered = [value - right_mean for value in right]
+    left_sum = sum(value * value for value in left_centered)
+    right_sum = sum(value * value for value in right_centered)
+    if left_sum == 0 or right_sum == 0:
+        return None
+    covariance = sum(x * y for x, y in zip(left_centered, right_centered))
+    return round(max(-1.0, min(1.0, covariance / (left_sum * right_sum) ** 0.5)), 4)
+
+
+def _average_ranks(values: list[float]) -> list[float]:
+    ordered = sorted(enumerate(values), key=lambda item: item[1])
+    ranks = [0.0] * len(values)
+    start = 0
+    while start < len(ordered):
+        end = start + 1
+        while end < len(ordered) and ordered[end][1] == ordered[start][1]:
+            end += 1
+        rank = ((start + 1) + end) / 2
+        for position in range(start, end):
+            ranks[ordered[position][0]] = rank
+        start = end
+    return ranks
+
+
+def _absolute_difference(left: float | None, right: float | None) -> float | None:
+    if left is None or right is None:
+        return None
+    return round(abs(left - right), 4)
 
 
 def _text_cell(value: Any) -> str | None:

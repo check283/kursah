@@ -4,7 +4,7 @@ from __future__ import annotations
 import unittest
 from pathlib import Path
 
-from src.engine import generate, metrics, validate_dataset
+from src.engine import constraint_report, generate, metrics, validate_dataset
 from src.spec import load_spec
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -194,6 +194,21 @@ class EngineTests(unittest.TestCase):
         self.assertIn("authors", summary["tables"])
         self.assertIn("books", summary["tables"])
         self.assertNotIn("customers", summary["tables"])
+
+    def test_constraint_report_counts_unique_values_and_foreign_keys(self) -> None:
+        data = generate(LIBRARY, seed=1)
+        clean = constraint_report(LIBRARY, data)
+        self.assertEqual(clean["violations"], 0)
+        self.assertEqual(clean["uniqueness"], 0)
+        self.assertEqual(clean["foreign_keys"], 0)
+        data["books"][0]["author_id"] = 999
+        broken_link = constraint_report(LIBRARY, data)
+        self.assertGreaterEqual(broken_link["foreign_keys"], 1)
+        self.assertGreaterEqual(broken_link["violations"], 1)
+        data = generate(LIBRARY, seed=1)
+        data["authors"][1]["author_id"] = data["authors"][0]["author_id"]
+        broken_unique = constraint_report(LIBRARY, data)
+        self.assertGreaterEqual(broken_unique["uniqueness"], 1)
 
 
 if __name__ == "__main__":

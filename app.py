@@ -5,12 +5,28 @@ import csv
 import io
 import json
 
+import altair as alt
+import pandas as pd
 import streamlit as st
 
 from src.csv_import import read_plain_csv, read_tables
 from src.database import check_connection, save_dataset
-from src.engine import Rows, generate, generate_like, metrics, plain_compare, validate_dataset
+from src.engine import (
+    Rows,
+    constraint_report,
+    generate,
+    generate_plain,
+    metrics,
+    plain_compare,
+    validate_dataset,
+)
 from src.spec import PROJECT_SCHEMA, Spec, load_spec
+
+_CSV_MODES = {
+    "Копирование строк": "copy",
+    "Генерация по шаблону": "template",
+    "Независимые колонки": "independent",
+}
 
 
 def _schema_token(spec: Spec) -> str:
@@ -52,6 +68,12 @@ def _show_dataset(spec: Spec, tables: Rows, title: str, key: str) -> None:
         )
     st.subheader("Статистики")
     st.json(summary)
+    report = constraint_report(spec, tables)
+    checks = st.columns(3)
+    checks[0].metric("Нарушения ограничений", report["violations"])
+    checks[1].metric("Повторы уникальных значений", report["uniqueness"])
+    checks[2].metric("Ошибки внешних ключей", report["foreign_keys"])
+    st.caption("Уникальность и внешние ключи проверяются по JSON-схеме. В режиме обычного CSV этих правил нет.")
     st.subheader("PostgreSQL")
     st.caption(f"Запись идёт только в схему {PROJECT_SCHEMA} и только в таблицы из JSON. Другие таблицы не очищаются.")
     if st.button("Проверить подключение", key=f"ping-{key}"):
@@ -86,37 +108,133 @@ def _show_plain(
         key=f"download-plain-{key}-{name}",
     )
     compared = plain_compare(name, columns, source, rows)["tables"][name]
-    sizes = st.columns(3)
+    sizes = st.columns(4)
     sizes[0].metric("Строк в источнике", compared["rows"]["source"])
     sizes[1].metric("Строк в результате", compared["rows"]["generated"])
-    sizes[2].metric("Доля точных строк", compared["exact_row_share"])
+    sizes[2].metric("Точное совпадение строки", compared["exact_row_share"])
+    non_id = compared["exact_non_id_row_share"]
+    sizes[3].metric("Совпадение без идентификаторов", "нет" if non_id is None else non_id)
+    st.caption(
+        "Совпадение без идентификаторов не учитывает колонки id и *_id и полностью уникальные целые. "
+        "Это доля строк, а не оценка приватности."
+    )
+    rules = compared["rule_checks"]
+    rule_columns = st.columns(4)
+    rule_columns[0].metric("Числа вне минимума и максимума", rules["numeric_out_of_range"])
+    rule_columns[1].metric("Незнакомые категории", rules["unseen_categories"])
+    rule_columns[2].metric("Повторы идентификаторов", rules["duplicate_ids"])
+    rule_columns[3].metric("Идентификаторы из файла", rules["reused_source_ids"])
+    st.caption("Эти четыре числа смотрят только на сам CSV. Обязательные поля, границы из JSON и внешние ключи требуют схему.")
+    _show_column_comparison(compared)
+    _show_correlation(compared["correlations"])
+
+
+def _show_column_comparison(compared: dict) -> None:
     numeric_rows = []
-    share_rows = []
     for column, stats in compared["columns"].items():
-        if "mean" in stats:
-            numeric_rows.append(
-                {
-                    "колонка": column,
-                    "среднее, источник": stats["mean"]["source"],
-                    "среднее, результат": stats["mean"]["generated"],
-                    "медиана, источник": stats["median"]["source"],
-                    "медиана, результат": stats["median"]["generated"],
-                }
-            )
-        shares = stats.get("share") or {}
-        for category, pair in shares.items():
-            share_rows.append(
-                {
-                    "колонка": column,
-                    "значение": category,
-                    "доля, источник": pair["source"],
-                    "доля, результат": pair["generated"],
-                }
+        if "mean" not in stats:
+            continue
+        numeric_rows.append(
+            {
+                "колонка": column,
+                "среднее, источник": stats["mean"]["source"],
+                "среднее, результат": stats["mean"]["generated"],
+                "медиана, источник": stats["median"]["source"],
+                "медиана, результат": stats["median"]["generated"],
+                "разброс, источник": stats["stdev"]["source"],
+                "разброс, результат": stats["stdev"]["generated"],
+            }
+        )
+        histogram = stats.get("histogram")
+        if histogram:
+            st.markdown(f"**{column}**")
+            st.bar_chart(
+                pd.DataFrame(
+                    {"источник": histogram["source"], "результат": histogram["generated"]},
+                    index=histogram["labels"],
+                ),
+                width="stretch",
             )
     if numeric_rows:
         st.dataframe(numeric_rows, width="stretch", hide_index=True)
-    if share_rows:
-        st.dataframe(share_rows, width="stretch", hide_index=True)
+    for column, stats in compared["columns"].items():
+        shares = stats.get("share") or {}
+        if not shares:
+            continue
+        ranked = sorted(shares, key=lambda item: max(shares[item]["source"], shares[item]["generated"]), reverse=True)
+        shown = ranked[:12]
+        frame = pd.DataFrame(
+            {
+                "источник": [shares[item]["source"] for item in shown],
+                "результат": [shares[item]["generated"] for item in shown],
+            },
+            index=[("пусто" if item is None else str(item)) for item in shown],
+        )
+        st.markdown(f"**{column}**")
+        if stats.get("total_variation") is not None:
+            st.caption(f"Суммарное отклонение долей: {stats['total_variation']}")
+        st.bar_chart(frame, width="stretch")
+        if len(ranked) > len(shown):
+            st.caption(f"На графике 12 значений из {len(ranked)}.")
+
+
+def _show_correlation(report: dict) -> None:
+    st.subheader("Корреляции")
+    errors = report["mean_absolute_error"]
+    mae = st.columns(2)
+    mae[0].metric("Средняя абсолютная разница Пирсона", "нет" if errors["pearson"] is None else errors["pearson"])
+    mae[1].metric("Средняя абсолютная разница Спирмена", "нет" if errors["spearman"] is None else errors["spearman"])
+    st.caption(
+        "В расчёт входят пары колонок, где на обеих сторонах есть хотя бы 3 полных строки и есть разброс. "
+        "Постоянные колонки пропускаются. Число показывает разницу матриц на этом файле и этом режиме."
+    )
+    if report["skipped"]:
+        skipped = ", ".join(f"{item['column']} ({item['reason']})" for item in report["skipped"])
+        st.caption("Пропущены: " + skipped)
+    if report["numeric_columns_omitted"]:
+        st.caption(f"Сверх первых 20 числовых колонок не сравнивались: {report['numeric_columns_omitted']}.")
+    if not report["pairs"]:
+        return
+    st.dataframe(
+        [
+            {
+                "колонки": " и ".join(pair["columns"]),
+                "Пирсон, источник": pair["source_pearson"],
+                "Пирсон, результат": pair["generated_pearson"],
+                "разница Пирсона": pair["pearson_abs_error"],
+                "Спирмен, источник": pair["source_spearman"],
+                "Спирмен, результат": pair["generated_spearman"],
+                "разница Спирмена": pair["spearman_abs_error"],
+            }
+            for pair in report["pairs"]
+        ],
+        width="stretch",
+        hide_index=True,
+    )
+    heat_rows = []
+    for pair in report["pairs"]:
+        left, right = pair["columns"]
+        for side, value_key in (("источник", "source_pearson"), ("результат", "generated_pearson")):
+            value = pair[value_key]
+            if value is None:
+                continue
+            heat_rows.append({"x": left, "y": right, "набор": side, "Пирсон": value})
+            heat_rows.append({"x": right, "y": left, "набор": side, "Пирсон": value})
+    if not heat_rows:
+        return
+    chart = (
+        alt.Chart(pd.DataFrame(heat_rows))
+        .mark_rect()
+        .encode(
+            x=alt.X("x:N", title=None),
+            y=alt.Y("y:N", title=None),
+            color=alt.Color("Пирсон:Q", scale=alt.Scale(domain=[-1, 1], scheme="blueorange")),
+            tooltip=["набор", "x", "y", "Пирсон"],
+        )
+        .properties(height=220)
+        .facet(column=alt.Column("набор:N", title=None))
+    )
+    st.altair_chart(chart, width="stretch")
 
 
 st.set_page_config(page_title="Генератор синтетических данных", page_icon="🧪", layout="wide")
@@ -127,6 +245,8 @@ with st.sidebar:
     st.header("Генерация")
     seed = st.number_input("Начальное значение генератора", min_value=0, value=42, step=1)
     row_count = st.number_input("Количество строк", min_value=1, max_value=100_000, value=100, step=1)
+    mode_label = st.radio("Режим CSV", list(_CSV_MODES), index=1)
+    mode = _CSV_MODES[mode_label]
 
 several = st.checkbox("Несколько CSV")
 if several:
@@ -159,18 +279,24 @@ else:
             st.markdown(f"**{name}**")
             st.caption("Колонки: " + ", ".join(columns))
             st.dataframe(rows[:20], width="stretch")
+        st.caption(
+            "Копирование берёт не-идентификаторы из одной случайной строки файла и ставит новые идентификаторы. "
+            "Шаблон сохраняет категории этой строки и сдвигает числа внутри наблюдаемого минимума и максимума. "
+            "Независимые колонки выбирают каждое поле отдельно, поэтому связь между полями для этого режима не задана. "
+            "Внешние ключи и границы из JSON здесь не задаются."
+        )
         if st.button("Сгенерировать по CSV", type="primary"):
             try:
                 st.session_state.plain_generated = [
-                    (name, columns, generate_like(columns, rows, int(row_count), int(seed)))
+                    (name, columns, generate_plain(columns, rows, int(row_count), int(seed), mode))
                     for name, columns, rows in parsed
                 ]
-                st.session_state.plain_token = tuple(item.name for item in uploads)
+                st.session_state.plain_token = (mode, tuple(item.name for item in uploads))
             except ValueError as exc:
                 st.session_state.plain_generated = None
                 st.error(str(exc))
         generated_plain = st.session_state.get("plain_generated")
-        if generated_plain and st.session_state.get("plain_token") == tuple(item.name for item in uploads):
+        if generated_plain and st.session_state.get("plain_token") == (mode, tuple(item.name for item in uploads)):
             st.subheader("Сгенерированные строки")
             sources = {name: rows for name, _columns, rows in parsed}
             for name, columns, rows in generated_plain:
@@ -199,6 +325,8 @@ with st.expander("Дополнительные настройки: связи и
             generated = st.session_state.get("generated")
             if generated is not None and st.session_state.get("generated_token") == token:
                 _show_dataset(spec, generated, "Данные по схеме", "save_generated")
+                st.session_state.schema_generated = generated
+                st.session_state.schema_generated_token = token
             schema_uploads = {
                 table.name: st.file_uploader(f"{table.name}.csv", type=["csv"], key=f"schema-csv-{table.name}")
                 for table in spec.tables
@@ -215,3 +343,20 @@ with st.expander("Дополнительные настройки: связи и
                     st.button("Сохранить загруженные данные в PostgreSQL", disabled=True, key="save_uploaded")
                 else:
                     _show_dataset(spec, uploaded, "Загруженные данные по схеме", "save_uploaded")
+                    generated_for_gap = st.session_state.get("schema_generated")
+                    same_schema = st.session_state.get("schema_generated_token") == token
+                    if generated_for_gap is not None and same_schema:
+                        st.subheader("Сравнение файла и генерации по схеме")
+                        st.caption(
+                            "Генератор следует правилам JSON, а не корреляциям загруженного файла. "
+                            "Ниже посчитанная разница на этих таблицах."
+                        )
+                        for table in spec.tables:
+                            table_columns = [column.name for column in table.columns]
+                            _show_plain(
+                                table.name,
+                                table_columns,
+                                generated_for_gap[table.name],
+                                "schema-gap",
+                                uploaded[table.name],
+                            )
