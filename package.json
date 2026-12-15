@@ -1,0 +1,8 @@
+{
+  "name": "synthetic-data-generator",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "start": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/start.ps1"
+  }
+}

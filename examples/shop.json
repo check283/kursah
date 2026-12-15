@@ -1,0 +1,69 @@
+{
+  "tables": [
+    {
+      "name": "customers",
+      "rows": 15,
+      "primary_key": "customer_id",
+      "columns": [
+        {
+          "name": "customer_id",
+          "type": "integer",
+          "required": true,
+          "unique": true,
+          "distribution": {"kind": "sequence", "start": 1}
+        },
+        {
+          "name": "age",
+          "type": "integer",
+          "required": true,
+          "minimum": 18,
+          "maximum": 100,
+          "distribution": {"kind": "uniform", "minimum": 18, "maximum": 80}
+        },
+        {
+          "name": "city",
+          "type": "text",
+          "required": true,
+          "categories": ["Москва", "Казань", "Новосибирск", "Екатеринбург", "Самара"],
+          "distribution": {"kind": "choice"}
+        }
+      ]
+    },
+    {
+      "name": "orders",
+      "rows": 40,
+      "primary_key": "order_id",
+      "columns": [
+        {
+          "name": "order_id",
+          "type": "integer",
+          "required": true,
+          "unique": true,
+          "distribution": {"kind": "sequence", "start": 1}
+        },
+        {
+          "name": "customer_id",
+          "type": "integer",
+          "required": true,
+          "references": {"table": "customers", "column": "customer_id"}
+        },
+        {
+          "name": "status",
+          "type": "text",
+          "required": true,
+          "categories": ["new", "paid", "cancelled"],
+          "distribution": {"kind": "choice", "weights": [1, 2, 1]}
+        },
+        {
+          "name": "amount",
+          "type": "number",
+          "required": true,
+          "minimum": 0,
+          "exclusive_minimum": true,
+          "decimals": 2,
+          "distribution": {"kind": "uniform", "minimum": 100, "maximum": 9000}
+        }
+      ]
+    }
+  ]
+}
