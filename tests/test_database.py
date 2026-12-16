@@ -1,11 +1,10 @@
-"""Safe SQL planning: only the project schema and the tables from the spec."""
 from __future__ import annotations
 
 import unittest
 
 from psycopg import sql
 
-from src.database import apply_save, create_table_statement
+from src.database import apply_save, connection_parameters, create_table_statement
 from src.engine import generate
 from src.spec import PROJECT_SCHEMA, load_spec
 
@@ -121,6 +120,26 @@ def _truncate_targets(cursor: Cursor) -> list[str]:
 
 
 class DatabaseTests(unittest.TestCase):
+    def test_connection_parameters_accept_ui_settings(self) -> None:
+        settings = {
+            "host": " localhost ",
+            "port": 5433,
+            "dbname": "kursach_demo",
+            "user": "postgres",
+            "password": "test-only",
+        }
+        self.assertEqual(
+            connection_parameters(settings),
+            {
+                "host": "localhost",
+                "port": 5433,
+                "dbname": "kursach_demo",
+                "user": "postgres",
+                "password": "test-only",
+                "connect_timeout": 5,
+            },
+        )
+
     def test_create_quotes_identifiers_and_literals(self) -> None:
         statement = create_table_statement(SPEC.table("authors"))
         parts = list(walk(statement))
@@ -160,6 +179,11 @@ class DatabaseTests(unittest.TestCase):
         cursor = Cursor(existing)
         apply_save(cursor, SPEC, data)
         self.assertEqual(_truncate_targets(cursor), ["books", "authors"])
+        truncate_operations = [
+            op for op in cursor.ops if op[0] == "execute" and "TRUNCATE" in _sql_text(op[1])
+        ]
+        self.assertEqual(len(truncate_operations), 1)
+        self.assertNotIn("CASCADE", _sql_text(truncate_operations[0][1]))
         self.assertNotIn("notes", _truncate_targets(cursor))
 
     def test_mismatch_stops_before_truncate(self) -> None:

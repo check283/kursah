@@ -1,4 +1,3 @@
-"""Save a schema-driven dataset into the project's own PostgreSQL schema."""
 from __future__ import annotations
 
 import os
@@ -18,7 +17,16 @@ ORDER BY ordinal_position
 """
 
 
-def connection_parameters() -> dict[str, Any]:
+def connection_parameters(settings: dict[str, Any] | None = None) -> dict[str, Any]:
+    if settings is not None:
+        return {
+            "host": str(settings["host"]).strip(),
+            "port": int(settings["port"]),
+            "dbname": str(settings["dbname"]).strip(),
+            "user": str(settings["user"]).strip(),
+            "password": str(settings.get("password", "")),
+            "connect_timeout": 5,
+        }
     return {
         "host": os.getenv("PGHOST", "localhost"),
         "port": int(os.getenv("PGPORT", "5432")),
@@ -29,18 +37,21 @@ def connection_parameters() -> dict[str, Any]:
     }
 
 
-def save_dataset(spec: Spec, tables: Rows) -> None:
-    """Create or replace only the tables named in the schema, inside the project schema."""
-    if not os.getenv("PGPASSWORD"):
-        raise ValueError("Задайте пароль PostgreSQL в переменной окружения PGPASSWORD")
+def save_dataset(
+    spec: Spec,
+    tables: Rows,
+    settings: dict[str, Any] | None = None,
+) -> None:
+    parameters = connection_parameters(settings)
+    if not parameters["password"]:
+        raise ValueError("Введите пароль PostgreSQL в настройках подключения")
     _require_complete(spec, tables)
-    with psycopg.connect(**connection_parameters()) as conn:
+    with psycopg.connect(**parameters) as conn:
         with conn.cursor() as cur:
             apply_save(cur, spec, tables)
 
 
 def apply_save(cur: Any, spec: Spec, tables: Rows) -> None:
-    """Write the dataset. Tables outside the schema are neither truncated nor dropped."""
     _require_complete(spec, tables)
     cur.execute(sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(sql.Identifier(PROJECT_SCHEMA)))
     found_by_table = {table.name: _existing_columns(cur, table.name) for table in spec.tables}
@@ -56,11 +67,15 @@ def apply_save(cur: Any, spec: Spec, tables: Rows) -> None:
     for table in spec.parents_first():
         if not found_by_table[table.name]:
             cur.execute(create_table_statement(table))
-    for table in spec.children_first():
-        if not found_by_table[table.name]:
-            continue
+    existing_tables = [table for table in spec.children_first() if found_by_table[table.name]]
+    if existing_tables:
         cur.execute(
-            sql.SQL("TRUNCATE TABLE {}.{}").format(sql.Identifier(PROJECT_SCHEMA), sql.Identifier(table.name))
+            sql.SQL("TRUNCATE TABLE {}").format(
+                sql.SQL(", ").join(
+                    sql.SQL("{}.{}").format(sql.Identifier(PROJECT_SCHEMA), sql.Identifier(table.name))
+                    for table in existing_tables
+                )
+            )
         )
     for table in spec.parents_first():
         cur.executemany(insert_statement(table), _parameters(table, tables[table.name]))
@@ -105,8 +120,8 @@ def insert_statement(table: TableSpec) -> sql.Composable:
     )
 
 
-def check_connection() -> str:
-    with psycopg.connect(**connection_parameters()) as conn:
+def check_connection(settings: dict[str, Any] | None = None) -> str:
+    with psycopg.connect(**connection_parameters(settings)) as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT current_database(), version()")
             name, version = cur.fetchone()

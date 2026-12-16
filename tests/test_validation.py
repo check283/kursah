@@ -1,4 +1,3 @@
-"""CSV validation against a caller-supplied schema."""
 from __future__ import annotations
 
 import unittest

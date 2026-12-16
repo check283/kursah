@@ -1,10 +1,10 @@
-"""Generation and validation for more than one domain schema."""
 from __future__ import annotations
 
 import unittest
 from pathlib import Path
 
-from src.engine import constraint_report, generate, metrics, validate_dataset
+from src.engine import constraint_report, generate, validate_dataset
+from src.metrics import metrics
 from src.spec import load_spec
 
 ROOT = Path(__file__).resolve().parents[1]

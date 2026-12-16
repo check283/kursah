@@ -1,11 +1,11 @@
-"""Plain CSV import and template generation, without a JSON schema."""
 from __future__ import annotations
 
 import unittest
 from decimal import Decimal
 
 from src.csv_import import read_plain_csv, table_name_from_filename
-from src.engine import generate_copy, generate_independent, generate_like, generate_plain, plain_compare, plain_metrics
+from src.csv_engine import generate_copy, generate_independent, generate_like, generate_plain
+from src.csv_metrics import plain_compare, plain_metrics
 
 
 class PlainCsvTests(unittest.TestCase):

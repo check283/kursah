@@ -1,4 +1,3 @@
-"""Schema parsing tests. The shop file is only one example."""
 from __future__ import annotations
 
 import unittest

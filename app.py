@@ -1,4 +1,3 @@
-"""Streamlit interface: plain CSV first, optional JSON schema for relations."""
 from __future__ import annotations
 
 import csv
@@ -10,16 +9,16 @@ import pandas as pd
 import streamlit as st
 
 from src.csv_import import read_plain_csv, read_tables
-from src.database import check_connection, save_dataset
+from src.database import check_connection, connection_parameters, save_dataset
 from src.engine import (
     Rows,
     constraint_report,
     generate,
-    generate_plain,
-    metrics,
-    plain_compare,
     validate_dataset,
 )
+from src.csv_engine import generate_plain
+from src.csv_metrics import plain_compare
+from src.metrics import metrics
 from src.spec import PROJECT_SCHEMA, Spec, load_spec
 
 _CSV_MODES = {
@@ -76,14 +75,40 @@ def _show_dataset(spec: Spec, tables: Rows, title: str, key: str) -> None:
     st.caption("Уникальность и внешние ключи проверяются по JSON-схеме. В режиме обычного CSV этих правил нет.")
     st.subheader("PostgreSQL")
     st.caption(f"Запись идёт только в схему {PROJECT_SCHEMA} и только в таблицы из JSON. Другие таблицы не очищаются.")
-    if st.button("Проверить подключение", key=f"ping-{key}"):
+    defaults = connection_parameters()
+    with st.form(f"pg-connection-{key}"):
+        st.text_input("Сервер", value=defaults["host"], key=f"pg-host-{key}")
+        st.number_input("Порт", min_value=1, max_value=65535, value=defaults["port"], key=f"pg-port-{key}")
+        st.text_input("База данных", value=defaults["dbname"], key=f"pg-db-{key}")
+        st.text_input("Пользователь", value=defaults["user"], key=f"pg-user-{key}")
+        password = st.text_input("Пароль PostgreSQL", type="password", key=f"pg-password-{key}")
+        check = st.form_submit_button("Проверить подключение")
+    connection_key = f"pg-connection-settings-{key}"
+    if check:
+        settings = {
+            "host": st.session_state[f"pg-host-{key}"],
+            "port": st.session_state[f"pg-port-{key}"],
+            "dbname": st.session_state[f"pg-db-{key}"],
+            "user": st.session_state[f"pg-user-{key}"],
+            "password": password or defaults["password"],
+        }
+        if not settings["password"]:
+            st.error("Введите пароль PostgreSQL в поле выше.")
+            st.session_state.pop(connection_key, None)
+        else:
+            try:
+                message = check_connection(settings)
+                st.session_state[connection_key] = settings
+                st.success(message)
+            except Exception as exc:
+                st.session_state.pop(connection_key, None)
+                st.error(f"Не удалось подключиться: {exc}")
+    settings = st.session_state.get(connection_key)
+    if settings:
+        st.caption("Подключение проверено. Пароль хранится только в текущей сессии приложения.")
+    if st.button("Сохранить в PostgreSQL", disabled=bool(errors) or settings is None, key=key):
         try:
-            st.success(check_connection())
-        except Exception as exc:
-            st.error(f"Не удалось подключиться: {exc}")
-    if st.button("Сохранить в PostgreSQL", disabled=bool(errors), key=key):
-        try:
-            save_dataset(spec, tables)
+            save_dataset(spec, tables, settings)
             names = ", ".join(table.name for table in spec.tables)
             st.success(f"Сохранены таблицы {names} в схему {PROJECT_SCHEMA}")
         except Exception as exc:

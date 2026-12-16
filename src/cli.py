@@ -1,4 +1,3 @@
-"""Command-line generation from a JSON schema."""
 from __future__ import annotations
 
 import argparse
@@ -6,7 +5,8 @@ import csv
 import json
 from pathlib import Path
 
-from .engine import generate, metrics
+from .engine import generate
+from .metrics import metrics
 from .spec import load_spec
 
 

@@ -1,4 +1,3 @@
-"""User schema for synthetic tables, columns and foreign keys."""
 from __future__ import annotations
 
 import json
@@ -101,7 +100,6 @@ class Spec:
 
 
 def load_spec(source: bytes | str | Path | Mapping[str, Any]) -> Spec:
-    """Load a schema from JSON bytes, text, a path, or an already parsed object."""
     if isinstance(source, Mapping):
         raw = dict(source)
     else:

@@ -1,4 +1,3 @@
-"""Load CSV files described by a user schema."""
 from __future__ import annotations
 
 import csv
@@ -16,7 +15,6 @@ _NUMBER_RE = re.compile(r"-?\d+(?:\.\d+)?\Z")
 
 
 def table_name_from_filename(filename: str) -> str:
-    """Use the file stem as the table name, whatever the user called the file."""
     stem = Path(filename).stem.strip()
     if not stem or stem in {".", ".."}:
         raise ValueError(f"{filename}: из имени файла не получается имя таблицы")
@@ -24,7 +22,6 @@ def table_name_from_filename(filename: str) -> str:
 
 
 def read_plain_csv(filename: str, raw: bytes) -> tuple[str, list[str], list[dict[str, str | None]], list[str]]:
-    """Read one CSV that is not tied to a JSON schema."""
     try:
         label = table_name_from_filename(filename)
     except ValueError as exc:
@@ -56,7 +53,6 @@ def read_plain_csv(filename: str, raw: bytes) -> tuple[str, list[str], list[dict
 
 
 def read_tables(spec: Spec, files: dict[str, bytes]) -> tuple[Rows | None, list[str]]:
-    """Parse one CSV per table and accept the dataset only when the schema checks pass."""
     tables: Rows = {}
     line_numbers: dict[str, list[int]] = {}
     errors: list[str] = []
