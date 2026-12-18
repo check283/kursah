@@ -8,7 +8,7 @@ import altair as alt
 import pandas as pd
 import streamlit as st
 
-from src.csv_import import read_plain_csv, read_tables
+from src.csv_import import read_plain_csv
 from src.database import check_connection, connection_parameters, save_dataset
 from src.engine import (
     Rows,
@@ -347,41 +347,8 @@ with st.expander("Дополнительные настройки: связи и
                 except ValueError as exc:
                     st.session_state.generated = None
                     st.error(str(exc))
-            generated = st.session_state.get("generated")
-            if generated is not None and st.session_state.get("generated_token") == token:
+            generated = None
+            if st.session_state.get("generated_token") == token:
+                generated = st.session_state.get("generated")
+            if generated is not None:
                 _show_dataset(spec, generated, "Данные по схеме", "save_generated")
-                st.session_state.schema_generated = generated
-                st.session_state.schema_generated_token = token
-            schema_uploads = {
-                table.name: st.file_uploader(f"{table.name}.csv", type=["csv"], key=f"schema-csv-{table.name}")
-                for table in spec.tables
-            }
-            if any(item is None for item in schema_uploads.values()):
-                st.caption("Чтобы проверить CSV по схеме, загрузите файл для каждой её таблицы.")
-            else:
-                files = {name: item.getvalue() for name, item in schema_uploads.items() if item is not None}
-                uploaded, upload_errors = read_tables(spec, files)
-                if upload_errors or uploaded is None:
-                    st.error("Проверка по схеме не пройдена. Сохранение в PostgreSQL недоступно.")
-                    for message in upload_errors:
-                        st.text(message)
-                    st.button("Сохранить загруженные данные в PostgreSQL", disabled=True, key="save_uploaded")
-                else:
-                    _show_dataset(spec, uploaded, "Загруженные данные по схеме", "save_uploaded")
-                    generated_for_gap = st.session_state.get("schema_generated")
-                    same_schema = st.session_state.get("schema_generated_token") == token
-                    if generated_for_gap is not None and same_schema:
-                        st.subheader("Сравнение файла и генерации по схеме")
-                        st.caption(
-                            "Генератор следует правилам JSON, а не корреляциям загруженного файла. "
-                            "Ниже посчитанная разница на этих таблицах."
-                        )
-                        for table in spec.tables:
-                            table_columns = [column.name for column in table.columns]
-                            _show_plain(
-                                table.name,
-                                table_columns,
-                                generated_for_gap[table.name],
-                                "schema-gap",
-                                uploaded[table.name],
-                            )
