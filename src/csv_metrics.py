@@ -147,6 +147,11 @@ def _plain_rule_checks(
     }
 
 
+def _histogram_number(value: float) -> str:
+    number = Decimal(str(value or 0)).normalize()
+    return f"{number:,f}".replace(",", " ").replace(".", ",")
+
+
 def _shared_histogram(source_values: list[float], generated_values: list[float], bins: int = 8) -> dict[str, Any] | None:
     values = source_values + generated_values
     if not values:
@@ -155,7 +160,7 @@ def _shared_histogram(source_values: list[float], generated_values: list[float],
     high = max(values)
     if low == high:
         return {
-            "labels": [f"{low:.4g}"],
+            "labels": [_histogram_number(low)],
             "source": [len(source_values)],
             "generated": [len(generated_values)],
         }
@@ -171,7 +176,10 @@ def _shared_histogram(source_values: list[float], generated_values: list[float],
             result[max(0, index)] += 1
         return result
 
-    labels = [f"{low + index * width:.4g}-{low + (index + 1) * width:.4g}" for index in range(bin_count)]
+    precision = max(2, 2 - Decimal(str(width)).adjusted())
+    edges = [low + index * width for index in range(bin_count)] + [high]
+    bounds = [_histogram_number(round(edge, precision)) for edge in edges]
+    labels = [f"{bounds[i]} – {bounds[i + 1]}" for i in range(bin_count)]
     return {"labels": labels, "source": counts(source_values), "generated": counts(generated_values)}
 
 

@@ -26,6 +26,8 @@ _CSV_MODES = {
     "Генерация по шаблону": "template",
     "Независимые колонки": "independent",
 }
+_SOURCE_LABEL = "Исходные данные"
+_GENERATED_LABEL = "Сгенерированные данные"
 
 
 def _schema_token(spec: Spec) -> str:
@@ -115,6 +117,13 @@ def _show_dataset(spec: Spec, tables: Rows, title: str, key: str) -> None:
             st.error(f"Не удалось сохранить данные: {exc}")
 
 
+def _format_match_share(share: float | None) -> str:
+    if share is None:
+        return "нет"
+    value = f"{share * 100:.2f}".rstrip("0").rstrip(".")
+    return value.replace(".", ",") + "%"
+
+
 def _show_plain(
     name: str,
     columns: list[str],
@@ -134,24 +143,69 @@ def _show_plain(
     )
     compared = plain_compare(name, columns, source, rows)["tables"][name]
     sizes = st.columns(4)
-    sizes[0].metric("Строк в источнике", compared["rows"]["source"])
-    sizes[1].metric("Строк в результате", compared["rows"]["generated"])
-    sizes[2].metric("Точное совпадение строки", compared["exact_row_share"])
-    non_id = compared["exact_non_id_row_share"]
-    sizes[3].metric("Совпадение без идентификаторов", "нет" if non_id is None else non_id)
-    st.caption(
-        "Совпадение без идентификаторов не учитывает колонки id и *_id и полностью уникальные целые. "
-        "Это доля строк, а не оценка приватности."
+    sizes[0].metric("Строк в исходном CSV", compared["rows"]["source"])
+    sizes[1].metric("Сгенерировано строк", compared["rows"]["generated"])
+    sizes[2].metric("Полные совпадения", _format_match_share(compared["exact_row_share"]))
+    sizes[3].metric(
+        "Совпадения без ID",
+        _format_match_share(compared["exact_non_id_row_share"]),
+        help="Программа пропускает столбцы id, *_id и целочисленные столбцы без повторов. "
+        "Эта проверка не гарантирует анонимность данных.",
     )
+    st.caption("Совпадения без ID — доля новых строк, которые уже были в CSV, если не учитывать идентификаторы.")
     rules = compared["rule_checks"]
     rule_columns = st.columns(4)
-    rule_columns[0].metric("Числа вне минимума и максимума", rules["numeric_out_of_range"])
-    rule_columns[1].metric("Незнакомые категории", rules["unseen_categories"])
-    rule_columns[2].metric("Повторы идентификаторов", rules["duplicate_ids"])
-    rule_columns[3].metric("Идентификаторы из файла", rules["reused_source_ids"])
-    st.caption("Эти четыре числа смотрят только на сам CSV. Обязательные поля, границы из JSON и внешние ключи требуют схему.")
+    rule_columns[0].metric("Числа вне диапазона CSV", rules["numeric_out_of_range"])
+    rule_columns[1].metric("Новые категории", rules["unseen_categories"])
+    rule_columns[2].metric("Повторы ID", rules["duplicate_ids"])
+    rule_columns[3].metric("ID из исходного CSV", rules["reused_source_ids"])
+    st.caption("Новые строки сравниваются с исходным CSV. Правила из JSON действуют при генерации по схеме.")
     _show_column_comparison(compared)
     _show_correlation(compared["correlations"])
+
+
+def _show_distribution(shares: pd.DataFrame, x_title: str) -> None:
+    data = shares.rename_axis("Значение").reset_index().melt(
+        id_vars="Значение", var_name="Набор", value_name="Доля"
+    )
+    order = [_SOURCE_LABEL, _GENERATED_LABEL]
+    chart = (
+        alt.Chart(data)
+        .mark_bar()
+        .encode(
+            x=alt.X(
+                "Значение:N",
+                title=x_title,
+                sort=None,
+                axis=alt.Axis(labelAngle=-35 if len(shares) > 5 else 0, labelOverlap=False, labelLimit=145),
+            ),
+            xOffset=alt.XOffset("Набор:N", sort=order),
+            y=alt.Y(
+                "Доля:Q",
+                title="Доля записей",
+                stack=None,
+                scale=alt.Scale(domainMin=0),
+                axis=alt.Axis(
+                    tickCount=5,
+                    format="~f",
+                    labelExpr="datum.value % 1 === 0 ? format(datum.value, '.1f') : datum.label",
+                ),
+            ),
+            color=alt.Color(
+                "Набор:N",
+                sort=order,
+                scale=alt.Scale(domain=order, range=["#4093df", "#e98a32"]),
+                legend=alt.Legend(title=None, orient="top", labelLimit=260),
+            ),
+            tooltip=[
+                alt.Tooltip("Значение:N", title=x_title),
+                "Набор:N",
+                alt.Tooltip("Доля:Q", format=".4~f"),
+            ],
+        )
+        .properties(height=390 if len(shares) > 5 else 320)
+    )
+    st.altair_chart(chart, width="stretch")
 
 
 def _show_column_comparison(compared: dict) -> None:
@@ -162,24 +216,28 @@ def _show_column_comparison(compared: dict) -> None:
         numeric_rows.append(
             {
                 "колонка": column,
-                "среднее, источник": stats["mean"]["source"],
-                "среднее, результат": stats["mean"]["generated"],
-                "медиана, источник": stats["median"]["source"],
-                "медиана, результат": stats["median"]["generated"],
-                "разброс, источник": stats["stdev"]["source"],
-                "разброс, результат": stats["stdev"]["generated"],
+                "Среднее в CSV": stats["mean"]["source"],
+                "Среднее после генерации": stats["mean"]["generated"],
+                "Медиана в CSV": stats["median"]["source"],
+                "Медиана после генерации": stats["median"]["generated"],
+                "Разброс в CSV": stats["stdev"]["source"],
+                "Разброс после генерации": stats["stdev"]["generated"],
             }
         )
         histogram = stats.get("histogram")
         if histogram:
             st.markdown(f"**{column}**")
-            st.bar_chart(
-                pd.DataFrame(
-                    {"источник": histogram["source"], "результат": histogram["generated"]},
-                    index=histogram["labels"],
-                ),
-                width="stretch",
+            counts = pd.DataFrame(
+                {_SOURCE_LABEL: histogram["source"], _GENERATED_LABEL: histogram["generated"]},
+                index=histogram["labels"],
             )
+            totals = counts.sum()
+            st.caption(
+                f"Доли среди заполненных строк. В исходном CSV — {totals[_SOURCE_LABEL]} "
+                f"из {compared['rows']['source']}, после генерации — {totals[_GENERATED_LABEL]} "
+                f"из {compared['rows']['generated']}."
+            )
+            _show_distribution(counts.div(totals), "Диапазон значений")
     if numeric_rows:
         st.dataframe(numeric_rows, width="stretch", hide_index=True)
     for column, stats in compared["columns"].items():
@@ -190,15 +248,15 @@ def _show_column_comparison(compared: dict) -> None:
         shown = ranked[:12]
         frame = pd.DataFrame(
             {
-                "источник": [shares[item]["source"] for item in shown],
-                "результат": [shares[item]["generated"] for item in shown],
+                _SOURCE_LABEL: [shares[item]["source"] for item in shown],
+                _GENERATED_LABEL: [shares[item]["generated"] for item in shown],
             },
             index=[("пусто" if item is None else str(item)) for item in shown],
         )
         st.markdown(f"**{column}**")
         if stats.get("total_variation") is not None:
             st.caption(f"Суммарное отклонение долей: {stats['total_variation']}")
-        st.bar_chart(frame, width="stretch")
+        _show_distribution(frame, "Категория")
         if len(ranked) > len(shown):
             st.caption(f"На графике 12 значений из {len(ranked)}.")
 
@@ -209,10 +267,13 @@ def _show_correlation(report: dict) -> None:
     mae = st.columns(2)
     mae[0].metric("Средняя абсолютная разница Пирсона", "нет" if errors["pearson"] is None else errors["pearson"])
     mae[1].metric("Средняя абсолютная разница Спирмена", "нет" if errors["spearman"] is None else errors["spearman"])
-    st.caption(
-        "В расчёт входят пары колонок, где на обеих сторонах есть хотя бы 3 полных строки и есть разброс. "
-        "Постоянные колонки пропускаются. Число показывает разницу матриц на этом файле и этом режиме."
-    )
+    if errors["pearson"] is not None or errors["spearman"] is not None:
+        st.caption("Чем ближе разница к нулю, тем лучше сохранились связи между числовыми столбцами.")
+    else:
+        st.caption(
+            "Недостаточно данных для сравнения. В каждом наборе нужны хотя бы три строки, "
+            "где оба числовых столбца заполнены и значения в каждом меняются."
+        )
     if report["skipped"]:
         skipped = ", ".join(f"{item['column']} ({item['reason']})" for item in report["skipped"])
         st.caption("Пропущены: " + skipped)
@@ -224,11 +285,11 @@ def _show_correlation(report: dict) -> None:
         [
             {
                 "колонки": " и ".join(pair["columns"]),
-                "Пирсон, источник": pair["source_pearson"],
-                "Пирсон, результат": pair["generated_pearson"],
+                "Пирсон в CSV": pair["source_pearson"],
+                "Пирсон после генерации": pair["generated_pearson"],
                 "разница Пирсона": pair["pearson_abs_error"],
-                "Спирмен, источник": pair["source_spearman"],
-                "Спирмен, результат": pair["generated_spearman"],
+                "Спирмен в CSV": pair["source_spearman"],
+                "Спирмен после генерации": pair["generated_spearman"],
                 "разница Спирмена": pair["spearman_abs_error"],
             }
             for pair in report["pairs"]
@@ -239,7 +300,7 @@ def _show_correlation(report: dict) -> None:
     heat_rows = []
     for pair in report["pairs"]:
         left, right = pair["columns"]
-        for side, value_key in (("источник", "source_pearson"), ("результат", "generated_pearson")):
+        for side, value_key in ((_SOURCE_LABEL, "source_pearson"), (_GENERATED_LABEL, "generated_pearson")):
             value = pair[value_key]
             if value is None:
                 continue

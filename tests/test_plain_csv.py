@@ -5,10 +5,23 @@ from decimal import Decimal
 
 from src.csv_import import read_plain_csv, table_name_from_filename
 from src.csv_engine import generate_copy, generate_independent, generate_like, generate_plain
-from src.csv_metrics import plain_compare, plain_metrics
+from src.csv_metrics import _shared_histogram, plain_compare, plain_metrics
 
 
 class PlainCsvTests(unittest.TestCase):
+    def test_histogram_uses_readable_salary_ranges(self) -> None:
+        histogram = _shared_histogram([133000.0, 250000.0] * 4, [185000.0])
+        self.assertEqual(histogram["labels"][0], "133 000 – 147 625")
+        self.assertEqual(histogram["labels"][-1], "235 375 – 250 000")
+        self.assertEqual(histogram["source"], [4, 0, 0, 0, 0, 0, 0, 4])
+        self.assertEqual(histogram["generated"], [0, 0, 0, 1, 0, 0, 0, 0])
+
+    def test_histogram_formats_constant_and_small_values(self) -> None:
+        constant = _shared_histogram([185000.0], [185000.0])
+        self.assertEqual(constant["labels"], ["185 000"])
+        small = _shared_histogram([-0.000001], [0.000001])
+        self.assertEqual(small["labels"], ["-0,000001 – 0", "0 – 0,000001"])
+
     def test_one_csv_uses_filename_and_keeps_values_in_observed_bounds(self) -> None:
         raw = "id,label,score\n1,альфа,10\n2,бета,40\n3,альфа,10\n".encode("utf-8")
         name, columns, rows, errors = read_plain_csv("shift-log.csv", raw)
